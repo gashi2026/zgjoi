@@ -35,3 +35,23 @@ export const SUSPEND_DURATIONS: readonly SuspendDuration[] = ["1d", "7d", "30d",
 export function addDays(now: Date, days: number) {
   return new Date(now.getTime() + days * 86400000);
 }
+
+/** Email only when a suspension starts, not when an already-active one is saved again. */
+export function shouldSendSuspensionEmail(wasAlreadyActive: boolean) {
+  return !wasAlreadyActive;
+}
+
+/** A queued suspension email may be sent only while that account is still suspended. */
+export function suspensionEmailDeliverable(
+  user: (SuspensionFields & { email: string }) | null | undefined,
+  to: string,
+  now = new Date(),
+) {
+  return Boolean(
+    user &&
+      !user.deletedAt &&
+      user.email === to &&
+      user.suspendedAt &&
+      (!user.suspendedUntil || user.suspendedUntil.getTime() > now.getTime()),
+  );
+}

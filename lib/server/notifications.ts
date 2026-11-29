@@ -7,7 +7,8 @@ import { notificationPreferences } from "./notification-preferences";
 import { hashToken } from "./tokens";
 import { emailRecipientAllowed, maskEmail } from "../email-allowlist";
 import { isLocale, localizePath, type Locale } from "../i18n/config";
-import { accountNoticeEmail, confirmSignupEmail, NOTICE_STYLE, renderEmail, resetPasswordEmail } from "../email/design";
+import { accountNoticeEmail, accountSuspendedEmail, confirmSignupEmail, NOTICE_STYLE, renderEmail, resetPasswordEmail } from "../email/design";
+import { suspensionEmailDeliverable } from "../suspension";
 
 /** Replies go to the public contact address, not the no-reply sender. */
 export const EMAIL_REPLY_TO = "info@zgjoi.com";
@@ -151,6 +152,35 @@ export async function queueAccountEmail(
   return { queued: true, jobId: job.id };
 }
 
+
+/** Transactional: always queued when delivery is configured, even if job emails are off.
+ * Delivery is allowed after the account is already suspended. A missing encryption key
+ * skips the job instead of throwing, so the caller can still complete the suspension.
+ */
+export async function queueSuspensionEmail(
+  tx: Prisma.TransactionClient,
+  input: { userId: string; to: string; until: Date | null; reason?: string | null; at: Date },
+) {
+  if (!input.to || !/^[a-fA-F0-9]{64}$/.test(process.env.ENCRYPTION_KEY ?? ""))
+    return { queued: false as const };
+  const job = await tx.outbox.create({
+    data: {
+      key: `suspension-email:${input.userId}:${input.at.getTime()}`,
+      kind: "EMAIL",
+      payloadEnc: encrypt(
+        JSON.stringify({
+          type: "ACCOUNT_SUSPENDED",
+          userId: input.userId,
+          to: input.to,
+          expiresAt: new Date(Date.now() + 23 * 3600_000).toISOString(),
+          ...renderEmail(accountSuspendedEmail({ until: input.until, reason: input.reason })),
+        }),
+      ),
+    },
+  });
+  return { queued: true as const, jobId: job.id };
+}
+
 /** First attempt for exactly the account email created by the current request.
  * The durable outbox remains responsible for later retries. No batch maintenance.
  */
@@ -159,6 +189,19 @@ export async function deliverAccountEmail(id: string) {
   const jobs = await db.$queryRaw<EmailJob[]>`
     UPDATE public."Outbox" SET state = 'PROCESSING', "lockedAt" = NOW(), attempts = attempts + 1
     WHERE id = ${id} AND kind = 'EMAIL' AND key LIKE 'account-email:%'
+      AND state = 'PENDING' AND attempts = 0 AND "availableAt" <= NOW()
+      AND "createdAt" > NOW() - INTERVAL '23 hours'
+    RETURNING id, "payloadEnc", key, attempts, "lockedAt"`;
+  return { accepted: (await submitEmailJobs(jobs)) === 1 };
+}
+
+
+/** First attempt for a just-queued email (any outbox key), e.g. a suspension notice. */
+export async function deliverQueuedEmail(id: string) {
+  if (!Object.values(accountEmailSetup()).every(Boolean)) return { accepted: false };
+  const jobs = await db.$queryRaw<EmailJob[]>`
+    UPDATE public."Outbox" SET state = 'PROCESSING', "lockedAt" = NOW(), attempts = attempts + 1
+    WHERE id = ${id} AND kind = 'EMAIL'
       AND state = 'PENDING' AND attempts = 0 AND "availableAt" <= NOW()
       AND "createdAt" > NOW() - INTERVAL '23 hours'
     RETURNING id, "payloadEnc", key, attempts, "lockedAt"`;
@@ -284,6 +327,13 @@ async function submitEmailJobs(jobs: EmailJob[]) {
           ? recipientOk
           : recipientOk && process.env.JOB_EMAILS_ENABLED === "true" && user.emailVerified && preference?.jobEmail;
         if (!allowed) throw new Error("MESSAGE_SUPPRESSED");
+      }
+      if (message.type === "ACCOUNT_SUSPENDED") {
+        const user = message.userId && await db.user.findUnique({
+          where: { id: message.userId },
+          select: { email: true, suspendedAt: true, suspendedUntil: true, deletedAt: true },
+        });
+        if (!suspensionEmailDeliverable(user || null, message.to)) throw new Error("MESSAGE_SUPPRESSED");
       }
       if (message.tokenId) {
         const token = await db.authToken.findUnique({

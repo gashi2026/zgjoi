@@ -8,12 +8,13 @@ import type { Actor } from "./auth";
 import { hashPassword } from "./auth";
 import { serializable } from "./marketplace";
 import { invariant } from "./errors";
-import { notify } from "./notifications";
+import { notify, queueSuspensionEmail } from "./notifications";
+import { scheduleQueuedEmail } from "./account-email";
 import { entityId, cleanText } from "../marketplace-validation";
 import { email, password } from "../validation";
 import { opaqueToken } from "./tokens";
 import { municipalityName } from "../kosovo-municipalities";
-import { SUSPEND_DURATIONS } from "../suspension";
+import { shouldSendSuspensionEmail, SUSPEND_DURATIONS, suspensionIsActive } from "../suspension";
 import {
   activeAccountWhere, afterEraseAccount, eraseAccount, preserveAdmin, setAdminProfessions,
   resolveSuspendedUntil,
@@ -236,8 +237,9 @@ export async function adminCommand(actor: Actor, input: unknown) {
       untilDate: z.string().trim().max(32).optional(),
     })
     .parse(envelope);
-  return serializable(async (tx) => {
+  const result = await serializable(async (tx) => {
     await adminAccess(actor, tx);
+    let emailJobId: string | undefined;
     if (action === "USER_SUSPEND" || action === "USER_RESTORE") {
       const target = await tx.user.findUnique({ where: { id: data.id } });
       invariant(target, "NOT_FOUND", 404, "Llogaria nuk u gjet.");
@@ -246,15 +248,32 @@ export async function adminCommand(actor: Actor, input: unknown) {
       if (action === "USER_SUSPEND") {
         const duration = data.duration ?? "permanent";
         const suspendedUntil = resolveSuspendedUntil(duration, data.untilDate);
+        const wasAlreadyActive = suspensionIsActive(target);
+        const suspendedAt = new Date();
         await tx.user.update({
           where: { id: data.id },
-          data: { suspendedAt: new Date(), suspendedUntil, suspensionReason: data.reason ?? null },
+          data: { suspendedAt, suspendedUntil, suspensionReason: data.reason ?? null },
         });
         await tx.session.deleteMany({ where: { userId: data.id } });
         await tx.authToken.updateMany({
           where: { userId: data.id, usedAt: null },
           data: { usedAt: new Date() },
         });
+        if (shouldSendSuspensionEmail(wasAlreadyActive)) {
+          try {
+            const queued = await queueSuspensionEmail(tx, {
+              userId: target.id,
+              to: target.email,
+              until: suspendedUntil,
+              reason: data.reason ?? null,
+              at: suspendedAt,
+            });
+            if (queued.queued) emailJobId = queued.jobId;
+          } catch {
+            // The suspension itself must succeed even if the notice cannot be queued.
+            console.error(JSON.stringify({ event: "suspension_email_queue_failed" }));
+          }
+        }
       } else {
         await tx.user.update({
           where: { id: data.id },
@@ -355,6 +374,8 @@ export async function adminCommand(actor: Actor, input: unknown) {
         meta: { reason: data.reason ?? null },
       },
     });
-    return { ok: true };
+    return { ok: true, emailJobId };
   });
+  scheduleQueuedEmail(result.emailJobId);
+  return { ok: true };
 }
