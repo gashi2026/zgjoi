@@ -149,6 +149,39 @@ export const welcomeEmail = (url: string): EmailContent => ({
   note: "Ke nevojë për ndihmë? Na shkruaj në info@zgjoi.com.",
 });
 
+
+/** Kosovo local date and time in Albanian, e.g. "10 dhjetor 2026 në 23:59". */
+export function formatKosovoDateTime(value: Date | string) {
+  return new Intl.DateTimeFormat("sq-XK", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+    timeZone: "Europe/Belgrade",
+  }).format(new Date(value));
+}
+
+export const accountSuspendedEmail = (n: { until?: Date | string | null; reason?: string | null } = {}): EmailContent => {
+  const until = n.until ? formatKosovoDateTime(n.until) : null;
+  const reason = n.reason?.trim() || null;
+  return {
+    subject: "Llogaria jote është pezulluar",
+    preheader: "Llogaria jote në Zgjoi është pezulluar.",
+    icon: "!",
+    title: "Llogaria jote është pezulluar",
+    subtitle: "Llogaria jote në Zgjoi nuk është e qasshme për momentin.",
+    body: [
+      until
+        ? `Llogaria jote është pezulluar deri më ${until}.`
+        : "Llogaria jote është pezulluar deri në njoftim të mëtejshëm.",
+      ...(reason ? [`Arsyeja: ${reason}`] : []),
+      "Nëse mendon se kjo është një gabim, na shkruaj në info@zgjoi.com.",
+    ],
+  };
+};
+
 /**
  * Reusable account notice (KYC result, offers, bookings, payments, job completion).
  * Content stays generic: an event title and an authenticated account link, never
