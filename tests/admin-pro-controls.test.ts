@@ -6,7 +6,7 @@ import {
   KOSOVO_MUNICIPALITIES, MUNICIPALITY_COUNT, filterMunicipalities, foldPlace, municipalityLabel,
   resolveMunicipality,
 } from "../lib/kosovo-municipalities";
-import { addDays, activeAccountWhere, suspensionIsActive } from "../lib/suspension";
+import { addDays, activeAccountWhere, shouldSendSuspensionEmail, suspensionEmailDeliverable, suspensionIsActive } from "../lib/suspension";
 import { endOfKosovoDate, resolveSuspendedUntil } from "../lib/server/suspension";
 
 test("Kosovo has 38 official municipalities and maps common aliases", () => {
@@ -99,4 +99,34 @@ test("admin pro controls SQL is additive, staging-guarded, and CI applies it to 
   assert.match(production, /ADD COLUMN IF NOT EXISTS "deletedAt"/);
   const prepare = readFileSync("scripts/prepare-test-db.mjs", "utf8");
   assert.match(prepare, /supabase\/staging\/admin-pro-controls\.sql/);
+});
+
+test("a suspension email is sent only when the account was not already suspended", () => {
+  assert.equal(shouldSendSuspensionEmail(false), true);
+  assert.equal(shouldSendSuspensionEmail(true), false);
+  const admin = readFileSync("lib/server/admin.ts", "utf8");
+  assert.match(admin, /queueSuspensionEmail/);
+  assert.match(admin, /shouldSendSuspensionEmail\(wasAlreadyActive\)/);
+  assert.match(admin, /suspension_email_queue_failed/);
+  assert.match(admin, /scheduleQueuedEmail/);
+  const notifications = readFileSync("lib/server/notifications.ts", "utf8");
+  const queue = notifications.slice(notifications.indexOf("export async function queueSuspensionEmail"), notifications.indexOf("export async function deliverAccountEmail"));
+  assert.match(queue, /type: "ACCOUNT_SUSPENDED"/);
+  assert.doesNotMatch(queue, /JOB_EMAILS_ENABLED/);
+  const deliver = notifications.slice(notifications.indexOf('if (message.type === "ACCOUNT_SUSPENDED")'), notifications.indexOf("if (message.tokenId)"));
+  assert.match(deliver, /suspensionEmailDeliverable/);
+  assert.doesNotMatch(deliver, /JOB_EMAILS_ENABLED/);
+});
+
+test("a queued suspension email is delivered only while the account stays suspended", () => {
+  const now = new Date("2026-12-01T12:00:00.000Z");
+  const to = "arta@example.test";
+  const active = { email: to, suspendedAt: new Date("2026-11-01T00:00:00Z"), suspendedUntil: new Date("2026-12-10T22:59:00Z") };
+  assert.equal(suspensionEmailDeliverable(active, to, now), true);
+  assert.equal(suspensionEmailDeliverable({ ...active, suspendedUntil: null }, to, now), true);
+  assert.equal(suspensionEmailDeliverable({ ...active, email: "other@example.test" }, to, now), false);
+  assert.equal(suspensionEmailDeliverable({ ...active, suspendedAt: null }, to, now), false);
+  assert.equal(suspensionEmailDeliverable({ ...active, suspendedUntil: new Date("2026-12-01T11:00:00Z") }, to, now), false);
+  assert.equal(suspensionEmailDeliverable({ ...active, deletedAt: now }, to, now), false);
+  assert.equal(suspensionEmailDeliverable(null, to, now), false);
 });
